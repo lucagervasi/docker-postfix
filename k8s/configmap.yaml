@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postfix-config
+  namespace: mail
+  labels:
+    app: postfix
+data:
+  syslog.conf: |
+    mail.* /var/log/mail.log
+    mail.* -/dev/stdout
+
+  supervisord.conf: |
+    [unix_http_server]
+    file=/run/supervisord.sock
+
+    [supervisord]
+    logfile=/var/log/supervisord.log
+    loglevel=info
+    nodaemon=true
+
+    [rpcinterface:supervisor]
+    supervisor.rpcinterface_factory = supervisor.rpcinterface:make_main_rpcinterface
+
+    [supervisorctl]
+    serverurl=unix:///run/supervisord.sock
+
+    [include]
+    files = /etc/supervisor.d/*.ini
+
+  opendkim.ini: |
+    [program:opendkim]
+    user=opendkim
+    command=/usr/sbin/opendkim -x /run/opendkim/opendkim.conf
+    autorestart=false
+    startsecs=0
+
+  postfix.ini: |
+    [program:postfix]
+    directory=/etc/postfix
+    command=/usr/sbin/postfix -c /etc/postfix start
+    startsecs=0
+    autorestart=false
+
+  postgrey.ini: |
+    [program:postgrey]
+    command=/usr/sbin/postgrey --inet 127.0.0.1:10023
+    user=postgrey
+    autorestart=false
+    startsecs=0
+
+  syslogd.ini: |
+    [program:syslog]
+    command=/sbin/syslogd
+    autorestart=false
+    startsecs=0

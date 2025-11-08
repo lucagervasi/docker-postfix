@@ -1,6 +1,4 @@
-FROM alpine:3.7
-
-RUN echo @edge http://dl-cdn.alpinelinux.org/alpine/edge/main >> /etc/apk/repositories
+FROM alpine:3.20
 
 RUN apk --update --no-cache upgrade
 RUN apk --update --no-cache add \

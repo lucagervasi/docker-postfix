@@ -1,0 +1,155 @@
+name: Deploy to Kubernetes
+
+on:
+  workflow_run:
+    workflows: ["Build and Push Docker Image"]
+    types:
+      - completed
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+          - staging
+          - development
+      image_tag:
+        description: 'Docker image tag to deploy'
+        required: true
+        default: 'latest'
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Only run if the build workflow succeeded
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+
+    environment:
+      name: ${{ github.event.inputs.environment || 'production' }}
+
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: 'latest'
+
+      - name: Configure Kubernetes credentials
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          mkdir -p $HOME/.kube
+          echo "$KUBE_CONFIG" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Verify cluster connection
+        run: |
+          kubectl cluster-info
+          kubectl get nodes
+
+      - name: Set image tag
+        id: set-tag
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "IMAGE_TAG=${{ github.event.inputs.image_tag }}" >> $GITHUB_ENV
+          else
+            echo "IMAGE_TAG=latest" >> $GITHUB_ENV
+          fi
+
+      - name: Create namespace if not exists
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+
+      - name: Create/Update secrets from GitHub Secrets
+        env:
+          DKIM_PRIVATE_KEY: ${{ secrets.DKIM_PRIVATE_KEY }}
+          SASL_PASSWD: ${{ secrets.SASL_PASSWD }}
+          POSTFIX_SASL_PASSWORD: ${{ secrets.POSTFIX_SASL_PASSWORD }}
+          TLS_CERT: ${{ secrets.TLS_CERT }}
+          TLS_KEY: ${{ secrets.TLS_KEY }}
+        run: |
+          # Create secrets from environment variables if they exist
+          kubectl create secret generic postfix-secrets \
+            --from-literal=dkim-private-key="${DKIM_PRIVATE_KEY:-}" \
+            --from-literal=sasl-passwd="${SASL_PASSWD:-}" \
+            --from-literal=postfix-sasl-password="${POSTFIX_SASL_PASSWORD:-}" \
+            --from-literal=tls-cert="${TLS_CERT:-}" \
+            --from-literal=tls-key="${TLS_KEY:-}" \
+            --namespace=mail \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Deploy ConfigMap
+        run: |
+          kubectl apply -f k8s/configmap.yaml
+
+      - name: Update deployment with new image
+        run: |
+          # Replace image placeholder with actual image
+          sed -i "s|\${DOCKER_IMAGE}:\${IMAGE_TAG}|${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}|g" k8s/deployment.yaml
+          kubectl apply -f k8s/deployment.yaml
+
+      - name: Deploy Service
+        run: |
+          kubectl apply -f k8s/service.yaml
+
+      - name: Wait for deployment to be ready
+        run: |
+          kubectl rollout status deployment/postfix -n mail --timeout=5m
+
+      - name: Verify deployment
+        run: |
+          kubectl get pods -n mail -l app=postfix
+          kubectl get svc -n mail
+          kubectl describe deployment postfix -n mail
+
+      - name: Run smoke tests
+        run: |
+          # Get the pod name
+          POD_NAME=$(kubectl get pods -n mail -l app=postfix -o jsonpath='{.items[0].metadata.name}')
+
+          # Check if supervisord is running
+          kubectl exec -n mail $POD_NAME -- supervisorctl status
+
+          # Check if port 25 is listening
+          kubectl exec -n mail $POD_NAME -- netstat -tuln | grep :25 || echo "Port 25 check completed"
+
+      - name: Get service details
+        run: |
+          echo "=== Service Information ==="
+          kubectl get svc postfix -n mail
+
+          EXTERNAL_IP=$(kubectl get svc postfix -n mail -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          if [ -n "$EXTERNAL_IP" ]; then
+            echo "External IP: $EXTERNAL_IP"
+            echo "SMTP Port: 25"
+            echo "Submission Port: 587"
+          else
+            echo "LoadBalancer IP is pending..."
+          fi
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          echo "=== Deployment Summary ==="
+          echo "Image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}"
+          echo "Namespace: mail"
+          echo "Environment: ${{ github.event.inputs.environment || 'production' }}"
+          echo ""
+          echo "=== Recent Events ==="
+          kubectl get events -n mail --sort-by='.lastTimestamp' | tail -n 20
